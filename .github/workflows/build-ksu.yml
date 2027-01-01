@@ -351,39 +351,20 @@ jobs:
           else:
               print("SKIP: blkdev.h already patched or pattern not found")
 
-          # 2. Fix include/linux/filter.h (bpf_jit_blinding_enabled)
-          fp = "include/linux/filter.h"
-          with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-              fs = f.read()
+          # 2. Fix kernel/bpf/verifier.c langsung (bypass guard CONFIG_BPF_JIT)
+          vp = "kernel/bpf/verifier.c"
+          with open(vp, "r", encoding="utf-8", errors="ignore") as f:
+              vs = f.read()
 
-          if "bpf_jit_blinding_enabled(" not in fs:
-              anchor = "static inline bool bpf_jit_kallsyms_enabled(void)\n{\n\treturn false;\n}"
-              stub = """static inline bool bpf_jit_kallsyms_enabled(void)
-          {
-          \treturn false;
-          }
-
-          static inline bool bpf_jit_blinding_enabled(struct bpf_prog *prog)
-          {
-          \treturn false;
-          }"""
-              if anchor in fs:
-                  fs = fs.replace(anchor, stub, 1)
-                  with open(fp, "w", encoding="utf-8") as f:
-                      f.write(fs)
-                  print("OK: added bpf_jit_blinding_enabled stub in include/linux/filter.h")
-              else:
-                  idx = fs.rfind("#endif")
-                  if idx != -1:
-                      extra = "\nstatic inline bool bpf_jit_blinding_enabled(struct bpf_prog *prog)\n{\n\treturn false;\n}\n"
-                      fs = fs[:idx] + extra + fs[idx:]
-                      with open(fp, "w", encoding="utf-8") as f:
-                          f.write(fs)
-                      print("OK: added bpf_jit_blinding_enabled stub (fallback) in include/linux/filter.h")
-                  else:
-                      print("WARN: gagal menemukan anchor di include/linux/filter.h")
+          target = "bool expect_blinding = bpf_jit_blinding_enabled(prog);"
+          replacement = "bool expect_blinding = false;"
+          if target in vs:
+              vs = vs.replace(target, replacement, 1)
+              with open(vp, "w", encoding="utf-8") as f:
+                  f.write(vs)
+              print("OK: patched expect_blinding in kernel/bpf/verifier.c")
           else:
-              print("SKIP: bpf_jit_blinding_enabled already exists in include/linux/filter.h")
+              print("SKIP: target not found in kernel/bpf/verifier.c")
           EOF
 
       - name: Build Kernel Image.gz
