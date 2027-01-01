@@ -327,6 +327,30 @@ jobs:
           make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
           grep -E "CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_OVERLAY_FS|CONFIG_TMPFS_XATTR" out/.config
 
+      - name: Fix blkdev.h in_flight guard (if needed)
+        working-directory: kernel
+        run: |
+          python3 - << 'EOF'
+          p = "include/linux/blkdev.h"
+          with open(p, "r", encoding="utf-8", errors="ignore") as f:
+              s = f.read()
+
+          old = "return q->in_flight[0] + q->in_flight[1];"
+          new = """#ifdef CONFIG_BLK_DEV_THROTTLING
+          \treturn q->in_flight[0] + q->in_flight[1];
+          #else
+          \treturn 0;
+          #endif"""
+
+          if old in s and "#ifdef CONFIG_BLK_DEV_THROTTLING\n\treturn q->in_flight[0]" not in s:
+              s = s.replace(old, new, 1)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s)
+              print("OK: patched queue_in_flight in include/linux/blkdev.h")
+          else:
+              print("SKIP: pattern not found or already patched")
+          EOF
+
       - name: Build Kernel Image.gz
         working-directory: kernel
         run: |
