@@ -1,0 +1,41 @@
+name: Build Astra KSU
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bka
+      - name: Siapkan toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev clang lld llvm gcc-aarch64-linux-gnu
+      - name: Ambil KernelSU-Next legacy
+        run: |
+          git clone --depth=1 -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          grep -q kernelsu drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q kernelsu drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+      # LANGKAH JAHITAN HOOK: isi dari panduan Gemini (patch manual hooks 6 file + path_umount)
+      # Tambahkan langkah patch di sini sebelum build.
+      - name: Konfigurasi Astra + KSU
+        run: |
+          mkdir -p out
+          cp astra.config out/.config
+          ./scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK
+          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -E 'CONFIG_KSU|CONFIG_LOCALVERSION' out/.config
+      - name: Build kernel
+        run: |
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- Image.gz-dtb || \
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- Image.gz
+      - name: Unggah hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-astra-ksu
+          path: |
+            out/arch/arm64/boot/Image.gz-dtb
+            out/arch/arm64/boot/Image.gz
+          if-no-files-found: warn
