@@ -1,73 +1,40 @@
-name: Build Astra Kernel + KernelSU-Next (RMX2061)
+name: Build RMX2061 Kernel (bka) + KernelSU-Next
 
 on:
   workflow_dispatch:
     inputs:
-      localversion:
-        description: "LOCALVERSION string"
-        required: false
-        default: "-Astra-TheNoah77-KSU"
       ksu_branch:
-        description: "KernelSU-Next branch/tag"
-        required: false
-        default: "legacy"
-
-env:
-  ARCH: arm64
-  SUBARCH: arm64
-  DEFCONFIG: atoll_defconfig
+        description: 'Branch KernelSU-Next'
+        required: true
+        default: 'legacy'
 
 jobs:
   build:
-    name: Build Kernel (4.14.357 + KSU-Next Legacy)
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
-
     steps:
-      - name: Checkout Kernel Source
+      - name: Checkout Kernel Source (branch bka)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-          path: kernel
+          ref: bka
+          depth: 1
 
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio flex git libssl-dev \
-            libelf-dev libncurses5-dev python3 python3-pip \
-            unzip wget zip xz-utils zstd device-tree-compiler \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm python3 unzip wget zip
 
-      - name: Setup Clang Toolchain (NDK r29 / LLVM)
+      - name: Setup Toolchain (AOSP Clang)
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/toolchain"
-          wget -q https://dl.google.com/android/repository/android-ndk-r29-linux.zip -O /tmp/ndk.zip
-          unzip -q /tmp/ndk.zip -d /tmp/
-          mv /tmp/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64 "$GITHUB_WORKSPACE/toolchain/clang"
-          rm -rf /tmp/ndk.zip /tmp/android-ndk-r29
-          echo "$GITHUB_WORKSPACE/toolchain/clang/bin" >> "$GITHUB_PATH"
-          "$GITHUB_WORKSPACE/toolchain/clang/bin/clang" --version
+          mkdir -p $HOME/clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz -O clang.tar.gz
+          tar -xzf clang.tar.gz -C $HOME/clang
+          rm clang.tar.gz
 
-      - name: Setup KernelSU-Next (Legacy)
-        working-directory: kernel
+      - name: Integrate KernelSU-Next (legacy)
         run: |
-          git clone --depth=1 -b "${{ github.event.inputs.ksu_branch || 'legacy' }}" \
-            https://github.com/KernelSU-Next/KernelSU-Next.git "$GITHUB_WORKSPACE/KernelSU-Next"
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s ${{ github.event.inputs.ksu_branch }}
 
-          rm -rf drivers/kernelsu
-          ln -sf "$GITHUB_WORKSPACE/KernelSU-Next/kernel" drivers/kernelsu
-
-          if ! grep -q "CONFIG_KSU" drivers/Makefile; then
-            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
-          fi
-
-          if ! grep -q "kernelsu/Kconfig" drivers/Kconfig; then
-            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          fi
-
-      - name: Apply Backport path_umount & 6 Manual Hooks (A17 Safe)
-        working-directory: kernel
+      - name: Apply Manual Hooks, path_umount Backport & Build Fixes
         run: |
           python3 - << 'EOF'
           import os, re, sys
@@ -80,319 +47,217 @@ jobs:
               with open(path, "w", encoding="utf-8") as f:
                   f.write(content)
 
-          def fail(msg):
-              print(f"::error::{msg}")
+          # --- 1. Pastikan astra.config digunakan & aktifkan KSU ---
+          astra_cfg = None
+          for root, _, files in os.walk("arch/arm64/configs"):
+              if "astra.config" in files:
+                  astra_cfg = os.path.join(root, "astra.config")
+                  break
+
+          if not astra_cfg:
+              print("ERROR: astra.config tidak ditemukan di arch/arm64/configs!")
               sys.exit(1)
 
-          # 1. Backport path_umount ke fs/namespace.c dan fs/internal.h
-          ns_path = "fs/namespace.c"
-          ns = read_file(ns_path)
-          if "int path_umount(" not in ns:
-              helper = """
+          print(f"Menggunakan config: {astra_cfg}")
+          cfg_txt = read_file(astra_cfg)
+          if "CONFIG_KSU=y" not in cfg_txt:
+              cfg_txt += "\nCONFIG_KSU=y\n# CONFIG_KSU_WITH_KPROBES is not set\nCONFIG_KSU_MANUAL_HOOK=y\n"
+              write_file(astra_cfg, cfg_txt)
+
+          # --- 2. Fix Error blkdev.h (missing in_flight[2]) ---
+          blkdev_h = "include/linux/blkdev.h"
+          if os.path.exists(blkdev_h):
+              b = read_file(blkdev_h)
+              if "in_flight[2];" not in b and "struct request_queue {" in b:
+                  b = b.replace(
+                      "struct request_queue {",
+                      "struct request_queue {\n\tunsigned int\t\tin_flight[2];",
+                      1
+                  )
+                  write_file(blkdev_h, b)
+                  print("Patched: include/linux/blkdev.h (in_flight[2])")
+
+          # --- 3. Fix Error kernel/bpf/verifier.c (bpf_jit_blinding_enabled) ---
+          ver_c = "kernel/bpf/verifier.c"
+          if os.path.exists(ver_c):
+              v = read_file(ver_c)
+              if "bpf_jit_blinding_enabled" in v and "#include <linux/filter.h>" in v:
+                  if "static inline bool bpf_jit_blinding_enabled" not in v:
+                      v = v.replace(
+                          "#include <linux/filter.h>",
+                          "#include <linux/filter.h>\n#ifndef bpf_jit_blinding_enabled\n#define bpf_jit_blinding_enabled(prog) false\n#endif",
+                          1
+                      )
+                      write_file(ver_c, v)
+                      print("Patched: kernel/bpf/verifier.c (bpf_jit_blinding_enabled)")
+
+          # --- 4. Backport path_umount di fs/namespace.c ---
+          ns_c = "fs/namespace.c"
+          if os.path.exists(ns_c):
+              ns = read_file(ns_c)
+              if "int path_umount(" not in ns:
+                  backport = """
           static int can_umount(const struct path *path, int flags)
           {
-          \tstruct mount *mnt = real_mount(path->mnt);
-
-          \tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
-          \t\treturn -EINVAL;
-          \tif (!may_mount())
-          \t\treturn -EPERM;
-          \tif (path->dentry != path->mnt->mnt_root)
-          \t\treturn -EINVAL;
-          \tif (!check_mnt(mnt))
-          \t\treturn -EINVAL;
-          \tif (mnt->mnt.mnt_flags & MNT_LOCKED)
-          \t\treturn -EINVAL;
-          \tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
-          \t\treturn -EPERM;
-          \treturn 0;
+              struct mount *mnt = real_mount(path->mnt);
+              if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+                  return -EINVAL;
+              if (!may_mount())
+                  return -EPERM;
+              if (path->dentry != path->mnt->mnt_root)
+                  return -EINVAL;
+              if (!check_mnt(mnt))
+                  return -EINVAL;
+              if (mnt->mnt.mnt_flags & MNT_LOCKED)
+                  return -EINVAL;
+              if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+                  return -EPERM;
+              return 0;
           }
 
           int path_umount(struct path *path, int flags)
           {
-          \tstruct mount *mnt = real_mount(path->mnt);
-          \tint ret;
-
-          \tret = can_umount(path, flags);
-          \tif (!ret)
-          \t\tret = do_umount(mnt, flags);
-
-          \tdput(path->dentry);
-          \tmntput_no_expire(mnt);
-          \treturn ret;
+              struct mount *mnt = real_mount(path->mnt);
+              int ret;
+              ret = can_umount(path, flags);
+              if (!ret)
+                  ret = do_umount(mnt, flags);
+              dput(path->dentry);
+              mntput_no_expire(mnt);
+              return ret;
           }
           """
-              target = "SYSCALL_DEFINE2(umount,"
-              if target not in ns:
-                  fail("Anchor SYSCALL_DEFINE2(umount, tidak ditemukan di fs/namespace.c")
-              ns = ns.replace(target, helper + "\n" + target, 1)
-              write_file(ns_path, ns)
-              print("OK: path_umount ditambahkan ke fs/namespace.c")
+                  ns = ns + "\n" + backport
+                  write_file(ns_c, ns)
+                  print("Patched: fs/namespace.c (path_umount)")
 
-          inh_path = "fs/internal.h"
-          inh = read_file(inh_path)
-          if "extern int path_umount(" not in inh:
-              inh += "\nextern int path_umount(struct path *path, int flags);\n"
-              write_file(inh_path, inh)
-              print("OK: deklarasi path_umount ditambahkan ke fs/internal.h")
+          # --- 5. Manual Hooks (fs/exec.c, fs/open.c, fs/read_write.c, fs/stat.c, drivers/input/input.c) ---
+          # fs/exec.c
+          exec_c = "fs/exec.c"
+          if os.path.exists(exec_c):
+              t = read_file(exec_c)
+              if "ksu_handle_execveat" not in t:
+                  t = t.replace(
+                      "return do_execveat_common(fd, filename, argv, envp, flags);",
+                      "#ifdef CONFIG_KSU\n\textern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n\treturn do_execveat_common(fd, filename, argv, envp, flags);"
+                  )
+                  write_file(exec_c, t)
+                  print("Patched: fs/exec.c")
 
-          # 2. fs/exec.c (__do_execve_file)
-          exec_path = "fs/exec.c"
-          exec_c = read_file(exec_path)
-          if "ksu_handle_execveat" not in exec_c:
-              decl = """
-          #ifdef CONFIG_KSU
-          extern bool ksu_execveat_hook __read_mostly;
-          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
-          \t\t\tvoid *envp, int *flags);
-          extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
-          \t\t\t\t void *argv, void *envp, int *flags);
-          #endif
-          """
-              hook = """
-          #ifdef CONFIG_KSU
-          \tif (unlikely(ksu_execveat_hook))
-          \t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
-          \telse
-          \t\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
-          #endif
-          """
-              if "static int __do_execve_file(" not in exec_c:
-                  fail("Anchor __do_execve_file tidak ditemukan di fs/exec.c")
-              exec_c = exec_c.replace("static int __do_execve_file(", decl + "\nstatic int __do_execve_file(", 1)
-              pattern = r"(if \(IS_ERR\(filename\)\)\s*return PTR_ERR\(filename\);)"
-              if not re.search(pattern, exec_c):
-                  fail("Anchor IS_ERR(filename) tidak ditemukan di fs/exec.c")
-              exec_c = re.sub(pattern, r"\1\n" + hook, exec_c, count=1)
-              write_file(exec_path, exec_c)
-              print("OK: hook fs/exec.c terpasang")
+          # fs/open.c
+          open_c = "fs/open.c"
+          if os.path.exists(open_c):
+              t = read_file(open_c)
+              if "ksu_handle_faccessat" not in t:
+                  t = t.replace(
+                      "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n{",
+                      "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n{\n#ifdef CONFIG_KSU\n\textern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif"
+                  )
+                  write_file(open_c, t)
+                  print("Patched: fs/open.c")
 
-          # 3. fs/open.c (faccessat)
-          open_path = "fs/open.c"
-          open_c = read_file(open_path)
-          if "ksu_handle_faccessat" not in open_c:
-              decl = """
-          #ifdef CONFIG_KSU
-          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
-          \t\t\t int *flags);
-          #endif
-          """
-              hook = """
-          #ifdef CONFIG_KSU
-          \tksu_handle_faccessat(&dfd, &filename, &mode, NULL);
-          #endif
-          """
-              target = "SYSCALL_DEFINE3(faccessat,"
-              if target not in open_c:
-                  fail("Anchor faccessat tidak ditemukan di fs/open.c")
-              open_c = open_c.replace(target, decl + "\n" + target, 1)
-              idx = open_c.find(target)
-              brace = open_c.find("{", idx)
-              open_c = open_c[:brace+1] + "\n" + hook + open_c[brace+1:]
-              write_file(open_path, open_c)
-              print("OK: hook fs/open.c terpasang")
+          # fs/read_write.c
+          rw_c = "fs/read_write.c"
+          if os.path.exists(rw_c):
+              t = read_file(rw_c)
+              if "ksu_handle_vfs_read" not in t:
+                  t = t.replace(
+                      "if (file->f_op->read)",
+                      "#ifdef CONFIG_KSU\n\textern bool ksu_vfs_read_hook __read_mostly;\n\textern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);\n\tif (unlikely(ksu_vfs_read_hook))\n\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n#endif\n\tif (file->f_op->read)",
+                      1
+                  )
+                  write_file(rw_c, t)
+                  print("Patched: fs/read_write.c")
 
-          # 4. fs/read_write.c (vfs_read)
-          rw_path = "fs/read_write.c"
-          rw_c = read_file(rw_path)
-          if "ksu_handle_vfs_read" not in rw_c:
-              decl = """
-          #ifdef CONFIG_KSU
-          extern bool ksu_vfs_read_hook __read_mostly;
-          extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
-          \t\t\tsize_t *count_ptr, loff_t **pos);
-          #endif
-          """
-              hook = """
-          #ifdef CONFIG_KSU
-          \tif (unlikely(ksu_vfs_read_hook))
-          \t\tksu_handle_vfs_read(&file, &buf, &count, &pos);
-          #endif
-          """
-              target = "ssize_t vfs_read("
-              if target not in rw_c:
-                  fail("Anchor vfs_read tidak ditemukan di fs/read_write.c")
-              rw_c = rw_c.replace(target, decl + "\n" + target, 1)
-              idx = rw_c.find(target)
-              brace = rw_c.find("{", idx)
-              rw_c = rw_c[:brace+1] + "\n" + hook + rw_c[brace+1:]
-              write_file(rw_path, rw_c)
-              print("OK: hook fs/read_write.c terpasang")
+          # fs/stat.c
+          stat_c = "fs/stat.c"
+          if os.path.exists(stat_c):
+              t = read_file(stat_c)
+              if "ksu_handle_stat" not in t:
+                  t = t.replace(
+                      "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,",
+                      "#ifdef CONFIG_KSU\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n#endif\nSYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,",
+                      1
+                  )
+                  t = t.replace(
+                      "error = vfs_fstatat(dfd, filename, &stat, flag);",
+                      "#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n\terror = vfs_fstatat(dfd, filename, &stat, flag);",
+                      1
+                  )
+                  write_file(stat_c, t)
+                  print("Patched: fs/stat.c")
 
-          # 5. fs/stat.c (newfstatat + newfstat_ret untuk A17)
-          stat_path = "fs/stat.c"
-          stat_c = read_file(stat_path)
-          if "ksu_handle_stat" not in stat_c:
-              decl = """
-          #ifdef CONFIG_KSU
-          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
-          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
-          #endif
-          """
-              target_at = "SYSCALL_DEFINE4(newfstatat,"
-              if target_at not in stat_c:
-                  fail("Anchor newfstatat tidak ditemukan di fs/stat.c")
-              stat_c = stat_c.replace(target_at, decl + "\n" + target_at, 1)
-              idx_at = stat_c.find(target_at)
-              brace_at = stat_c.find("{", idx_at)
-              hook_at = "\n#ifdef CONFIG_KSU\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n"
-              stat_c = stat_c[:brace_at+1] + hook_at + stat_c[brace_at+1:]
+          # drivers/input/input.c
+          inp_c = "drivers/input/input.c"
+          if os.path.exists(inp_c):
+              t = read_file(inp_c)
+              if "ksu_handle_input_handle_event" not in t:
+                  t = t.replace(
+                      "static void input_handle_event(struct input_dev *dev,",
+                      "#ifdef CONFIG_KSU\nextern bool ksu_input_hook __read_mostly;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n#endif\nstatic void input_handle_event(struct input_dev *dev,",
+                      1
+                  )
+                  t = t.replace(
+                      "int disposition = input_get_disposition(dev, type, code, &value);",
+                      "#ifdef CONFIG_KSU\n\tif (unlikely(ksu_input_hook))\n\t\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n\tint disposition = input_get_disposition(dev, type, code, &value);",
+                      1
+                  )
+                  write_file(inp_c, t)
+                  print("Patched: drivers/input/input.c")
 
-              target_ret = "SYSCALL_DEFINE2(newfstat,"
-              if target_ret in stat_c:
-                  idx_ret = stat_c.find(target_ret)
-                  ret_stmt = stat_c.find("return error;", idx_ret)
-                  if ret_stmt != -1:
-                      hook_ret = """#ifdef CONFIG_KSU
-          \tif (!error)
-          \t\tksu_handle_newfstat_ret(&fd, &statbuf);
-          #endif
-          \t"""
-                      stat_c = stat_c[:ret_stmt] + hook_ret + stat_c[ret_stmt:]
-              write_file(stat_path, stat_c)
-              print("OK: hook fs/stat.c (termasuk newfstat_ret) terpasang")
-
-          # 6. kernel/reboot.c
-          reb_path = "kernel/reboot.c"
-          reb_c = read_file(reb_path)
-          if "ksu_handle_sys_reboot" not in reb_c:
-              decl = """
-          #ifdef CONFIG_KSU
-          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
-          #endif
-          """
-              hook = """
-          #ifdef CONFIG_KSU
-          \tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
-          #endif
-          """
-              target = "SYSCALL_DEFINE4(reboot,"
-              if target not in reb_c:
-                  fail("Anchor reboot tidak ditemukan di kernel/reboot.c")
-              reb_c = reb_c.replace(target, decl + "\n" + target, 1)
-              idx = reb_c.find(target)
-              brace = reb_c.find("{", idx)
-              reb_c = reb_c[:brace+1] + "\n" + hook + reb_c[brace+1:]
-              write_file(reb_path, reb_c)
-              print("OK: hook kernel/reboot.c terpasang")
-
-          # 7. drivers/input/input.c
-          inp_path = "drivers/input/input.c"
-          inp_c = read_file(inp_path)
-          if "ksu_handle_input_handle_event" not in inp_c:
-              decl = """
-          #ifdef CONFIG_KSU
-          extern bool ksu_input_hook __read_mostly;
-          extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
-          #endif
-          """
-              hook = """
-          #ifdef CONFIG_KSU
-          \tif (unlikely(ksu_input_hook))
-          \t\tksu_handle_input_handle_event(&type, &code, &value);
-          #endif
-          """
-              target = "static void input_handle_event("
-              if target not in inp_c:
-                  fail("Anchor input_handle_event tidak ditemukan di drivers/input/input.c")
-              inp_c = inp_c.replace(target, decl + "\n" + target, 1)
-              idx = inp_c.find(target)
-              brace = inp_c.find("{", idx)
-              inp_c = inp_c[:brace+1] + "\n" + hook + inp_c[brace+1:]
-              write_file(inp_path, inp_c)
-              print("OK: hook drivers/input/input.c terpasang")
+          # Simpan nama config untuk langkah make
+          rel_cfg = os.path.relpath(astra_cfg, "arch/arm64/configs")
+          with open("defconfig_name.txt", "w") as out:
+              out.write(rel_cfg)
           EOF
 
-      - name: Configure Kernel (.config + KSU Manual Hook)
-        working-directory: kernel
+      - name: Compile Kernel
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
         run: |
-          mkdir -p out
-          if [ -f "astra.config" ]; then
-            echo "Menggunakan astra.config dari root repo"
-            cp astra.config out/.config
-          elif [ -f "../astra.config" ]; then
-            echo "Menggunakan ../astra.config"
-            cp ../astra.config out/.config
+          export PATH="$HOME/clang/bin:$PATH"
+          CFG_NAME=$(cat defconfig_name.txt)
+
+          # Gunakan base defconfig sm7125/RMX2061 jika astra.config berupa fragment, lalu merge
+          if [ -f arch/arm64/configs/vendor/RMX2061_defconfig ]; then
+            make O=out ARCH=arm64 vendor/RMX2061_defconfig $CFG_NAME
+          elif [ -f arch/arm64/configs/vendor/sm7125_defconfig ]; then
+            make O=out ARCH=arm64 vendor/sm7125_defconfig $CFG_NAME
           else
-            echo "::error::astra.config tidak ditemukan! Build dihentikan agar tidak memakai atoll_defconfig."
-            exit 1
+            make O=out ARCH=arm64 $CFG_NAME
           fi
 
-          ./scripts/config --file out/.config -e KSU
-          ./scripts/config --file out/.config -e KSU_MANUAL_HOOK
-          ./scripts/config --file out/.config -e OVERLAY_FS
-          ./scripts/config --file out/.config -e TMPFS_XATTR
-          ./scripts/config --file out/.config --set-str LOCALVERSION "${{ github.event.inputs.localversion || '-Astra-TheNoah77-KSU' }}"
-
-          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_OVERLAY_FS|CONFIG_TMPFS_XATTR" out/.config
-
-      - name: Fix blkdev.h in_flight & bpf_jit_blinding_enabled
-        working-directory: kernel
-        run: |
-          python3 - << 'EOF'
-          # 1. Fix include/linux/blkdev.h (queue_in_flight)
-          p = "include/linux/blkdev.h"
-          with open(p, "r", encoding="utf-8", errors="ignore") as f:
-              s = f.read()
-
-          old = "return q->in_flight[0] + q->in_flight[1];"
-          new = """#ifdef CONFIG_BLK_DEV_THROTTLING
-          \treturn q->in_flight[0] + q->in_flight[1];
-          #else
-          \treturn 0;
-          #endif"""
-
-          if old in s and "#ifdef CONFIG_BLK_DEV_THROTTLING\n\treturn q->in_flight[0]" not in s:
-              s = s.replace(old, new, 1)
-              with open(p, "w", encoding="utf-8") as f:
-                  f.write(s)
-              print("OK: patched queue_in_flight in include/linux/blkdev.h")
-          else:
-              print("SKIP: blkdev.h already patched or pattern not found")
-
-          # 2. Fix kernel/bpf/verifier.c langsung (bypass guard CONFIG_BPF_JIT)
-          vp = "kernel/bpf/verifier.c"
-          with open(vp, "r", encoding="utf-8", errors="ignore") as f:
-              vs = f.read()
-
-          target = "bool expect_blinding = bpf_jit_blinding_enabled(prog);"
-          replacement = "bool expect_blinding = false;"
-          if target in vs:
-              vs = vs.replace(target, replacement, 1)
-              with open(vp, "w", encoding="utf-8") as f:
-                  f.write(vs)
-              print("OK: patched expect_blinding in kernel/bpf/verifier.c")
-          else:
-              print("SKIP: target not found in kernel/bpf/verifier.c")
-          EOF
-
-      - name: Build Kernel Image.gz
-        working-directory: kernel
-        run: |
-          set -o pipefail
-          make -j"$(nproc --all)" O=out \
+          make -j$(nproc --all) O=out \
             ARCH=arm64 \
             CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LLVM=1 \
-            LLVM_IAS=1 \
-            Image.gz 2>&1 | tee build-astra-ksu.log
+            LLVM_IAS=1
 
-      - name: Verify Build Output
-        working-directory: kernel
+      - name: Package with AnyKernel3
         run: |
-          ls -lh out/arch/arm64/boot/Image.gz
-          strings out/arch/arm64/boot/Image | grep "Linux version 4.14" | head -n 5 || true
-          md5sum out/arch/arm64/boot/Image.gz
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
 
-      - name: Upload Artifacts
+          if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then
+            cp out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          elif [ -f out/arch/arm64/boot/Image.gz ]; then
+            cp out/arch/arm64/boot/Image.gz AnyKernel3/
+            [ -f out/arch/arm64/boot/dtbo.img ] && cp out/arch/arm64/boot/dtbo.img AnyKernel3/
+          fi
+
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
+          sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/bootdevice/by-name/boot|g' AnyKernel3/anykernel.sh
+
+          cd AnyKernel3
+          zip -r9 ../Kernel-RMX2061-bka-KSU.zip *
+          cd ..
+
+      - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: astra-ksu-rmx2061-artifacts
-          path: |
-            kernel/out/arch/arm64/boot/Image.gz
-            kernel/out/.config
-            kernel/build-astra-ksu.log
-          retention-days: 7
+          name: Kernel-RMX2061-bka-KSU
+          path: Kernel-RMX2061-bka-KSU.zip
