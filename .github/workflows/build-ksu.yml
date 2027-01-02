@@ -1,4 +1,4 @@
-name: Build RMX2061 Kernel (bka) + KernelSU-Next
+name: Build RMX2061 Kernel (bka) + KernelSU-Next + SusFS
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ jobs:
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm python3 unzip wget zip
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lld llvm patch python3 unzip wget zip
 
       - name: Setup Toolchain (AOSP Clang)
         run: |
@@ -34,10 +34,29 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s ${{ github.event.inputs.ksu_branch }}
 
-      - name: Apply Manual Hooks, path_umount Backport & Build Fixes
+      - name: Integrate SusFS4KSU (kernel-4.14)
+        run: |
+          git clone --depth=1 -b kernel-4.14 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || true
+          if [ -d susfs4ksu/kernel_patches ]; then
+            echo "Menyalin file inti SusFS ke source kernel..."
+            cp -f susfs4ksu/kernel_patches/fs/* fs/ 2>/dev/null || true
+            cp -f susfs4ksu/kernel_patches/include/linux/* include/linux/ 2>/dev/null || true
+
+            # Terapkan patch kernel SusFS untuk 4.14 (toleran terhadap offset baris)
+            if [ -f susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch ]; then
+              patch -p1 --forward --fuzz=3 < susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch || echo "PERINGATAN: Beberapa hunk patch 4.14 di-skip (periksa log jika perlu)."
+            fi
+
+            # Terapkan patch SusFS ke KernelSU jika ada
+            if [ -d KernelSU-Next ] && [ -f susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+              (cd KernelSU-Next && patch -p1 --forward --fuzz=3 < ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch) || echo "PERINGATAN: Patch KSU SusFS di-skip/sudah terpasang."
+            fi
+          fi
+
+      - name: Apply Config, Manual Hooks, path_umount & Build Fixes
         run: |
           python3 - << 'EOF'
-          import os, re, sys
+          import os, sys
 
           def read_file(path):
               with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -47,22 +66,63 @@ jobs:
               with open(path, "w", encoding="utf-8") as f:
                   f.write(content)
 
-          # --- 1. Pastikan astra.config digunakan & aktifkan KSU ---
+          # --- 1. Cari otomatis file config / defconfig yang tersedia ---
           astra_cfg = None
+          prioritas = [
+              "astra.config",
+              "astra_defconfig",
+              "RMX2061_defconfig",
+              "rmx2061_defconfig",
+              "sm7125_defconfig",
+          ]
+
+          semua_cfg = []
           for root, _, files in os.walk("arch/arm64/configs"):
-              if "astra.config" in files:
-                  astra_cfg = os.path.join(root, "astra.config")
+              for fname in files:
+                  semua_cfg.append(os.path.join(root, fname))
+
+          for target in prioritas:
+              for path in semua_cfg:
+                  if os.path.basename(path).lower() == target.lower():
+                      astra_cfg = path
+                      break
+              if astra_cfg:
                   break
 
           if not astra_cfg:
-              print("ERROR: astra.config tidak ditemukan di arch/arm64/configs!")
+              print("ERROR: Tidak ada config prioritas yang ditemukan! Daftar file di arch/arm64/configs:")
+              for p in sorted(semua_cfg):
+                  print(" -", p)
               sys.exit(1)
 
           print(f"Menggunakan config: {astra_cfg}")
           cfg_txt = read_file(astra_cfg)
+
+          ksu_susfs_flags = """
+          # KernelSU-Next (Manual Hook, tanpa KPROBES)
+          CONFIG_KSU=y
+          # CONFIG_KSU_WITH_KPROBES is not set
+          CONFIG_KSU_MANUAL_HOOK=y
+
+          # SusFS Stealth Options
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_SU=n
+          CONFIG_KSU_SUSFS_ENABLE_LOG=n
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          """
           if "CONFIG_KSU=y" not in cfg_txt:
-              cfg_txt += "\nCONFIG_KSU=y\n# CONFIG_KSU_WITH_KPROBES is not set\nCONFIG_KSU_MANUAL_HOOK=y\n"
+              cfg_txt += "\n" + ksu_susfs_flags + "\n"
               write_file(astra_cfg, cfg_txt)
+              print("Ditambahkan: Flag CONFIG_KSU + CONFIG_KSU_SUSFS")
 
           # --- 2. Fix Error blkdev.h (missing in_flight[2]) ---
           blkdev_h = "include/linux/blkdev.h"
@@ -132,7 +192,6 @@ jobs:
                   print("Patched: fs/namespace.c (path_umount)")
 
           # --- 5. Manual Hooks (fs/exec.c, fs/open.c, fs/read_write.c, fs/stat.c, drivers/input/input.c) ---
-          # fs/exec.c
           exec_c = "fs/exec.c"
           if os.path.exists(exec_c):
               t = read_file(exec_c)
@@ -144,7 +203,6 @@ jobs:
                   write_file(exec_c, t)
                   print("Patched: fs/exec.c")
 
-          # fs/open.c
           open_c = "fs/open.c"
           if os.path.exists(open_c):
               t = read_file(open_c)
@@ -156,7 +214,6 @@ jobs:
                   write_file(open_c, t)
                   print("Patched: fs/open.c")
 
-          # fs/read_write.c
           rw_c = "fs/read_write.c"
           if os.path.exists(rw_c):
               t = read_file(rw_c)
@@ -169,7 +226,6 @@ jobs:
                   write_file(rw_c, t)
                   print("Patched: fs/read_write.c")
 
-          # fs/stat.c
           stat_c = "fs/stat.c"
           if os.path.exists(stat_c):
               t = read_file(stat_c)
@@ -187,7 +243,6 @@ jobs:
                   write_file(stat_c, t)
                   print("Patched: fs/stat.c")
 
-          # drivers/input/input.c
           inp_c = "drivers/input/input.c"
           if os.path.exists(inp_c):
               t = read_file(inp_c)
@@ -205,7 +260,7 @@ jobs:
                   write_file(inp_c, t)
                   print("Patched: drivers/input/input.c")
 
-          # Simpan nama config untuk langkah make
+          # --- 6. Pastikan nama defconfig tersimpan ---
           rel_cfg = os.path.relpath(astra_cfg, "arch/arm64/configs")
           with open("defconfig_name.txt", "w") as out:
               out.write(rel_cfg)
@@ -219,11 +274,14 @@ jobs:
           export PATH="$HOME/clang/bin:$PATH"
           CFG_NAME=$(cat defconfig_name.txt)
 
-          # Gunakan base defconfig sm7125/RMX2061 jika astra.config berupa fragment, lalu merge
-          if [ -f arch/arm64/configs/vendor/RMX2061_defconfig ]; then
-            make O=out ARCH=arm64 vendor/RMX2061_defconfig $CFG_NAME
-          elif [ -f arch/arm64/configs/vendor/sm7125_defconfig ]; then
-            make O=out ARCH=arm64 vendor/sm7125_defconfig $CFG_NAME
+          if [[ "$CFG_NAME" == *.config ]]; then
+            if [ -f arch/arm64/configs/vendor/RMX2061_defconfig ]; then
+              make O=out ARCH=arm64 vendor/RMX2061_defconfig $CFG_NAME
+            elif [ -f arch/arm64/configs/vendor/sm7125_defconfig ]; then
+              make O=out ARCH=arm64 vendor/sm7125_defconfig $CFG_NAME
+            else
+              make O=out ARCH=arm64 $CFG_NAME
+            fi
           else
             make O=out ARCH=arm64 $CFG_NAME
           fi
@@ -253,11 +311,12 @@ jobs:
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/bootdevice/by-name/boot|g' AnyKernel3/anykernel.sh
 
           cd AnyKernel3
-          zip -r9 ../Kernel-RMX2061-bka-KSU.zip *
+          zip -r9 ../Kernel-RMX2061-bka-KSU-SusFS.zip *
           cd ..
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Kernel-RMX2061-bka-KSU
-          path: Kernel-RMX2061-bka-KSU.zip
+          name: Kernel-RMX2061-bka-KSU-SusFS
+          path: Kernel-RMX2061-bka-KSU-SusFS.zip
+          
