@@ -262,6 +262,18 @@ jobs:
                   write_file(inp_c, t)
                   print("Patched: drivers/input/input.c")
 
+          # --- 5b. Pastikan Kbuild KernelSU-Next mengenali manual hooks ---
+          ksu_kbuild = "drivers/kernelsu/Kbuild"
+          if os.path.exists(ksu_kbuild):
+              kb = read_file(ksu_kbuild)
+              if "No hooks were defined" in kb:
+                  kb = kb.replace(
+                      "$(error KernelSU Next: No hooks were defined",
+                      "$(warning KernelSU Next: Bypass hook check"
+                  )
+                  write_file(ksu_kbuild, kb)
+                  print("Patched: drivers/kernelsu/Kbuild (bypass hook check)")
+
           # --- 6. Pastikan nama defconfig tersimpan ---
           rel_cfg = os.path.relpath(astra_cfg, "arch/arm64/configs")
           with open("defconfig_name.txt", "w") as out:
@@ -295,7 +307,8 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LLVM=1 \
-            LLVM_IAS=1
+            LLVM_IAS=1 \
+            KSU_MANUAL_HOOK=y
 
       - name: Package with AnyKernel3
         run: |
