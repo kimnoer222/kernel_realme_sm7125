@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: bka
-          depth: 1
+          fetch-depth: 1
 
       - name: Install Build Dependencies
         run: |
@@ -69,6 +69,8 @@ jobs:
           # --- 1. Cari otomatis file config / defconfig yang tersedia ---
           astra_cfg = None
           prioritas = [
+              "atoll-perf_defconfig",
+              "atoll_defconfig",
               "astra.config",
               "astra_defconfig",
               "RMX2061_defconfig",
@@ -275,10 +277,10 @@ jobs:
           CFG_NAME=$(cat defconfig_name.txt)
 
           if [[ "$CFG_NAME" == *.config ]]; then
-            if [ -f arch/arm64/configs/vendor/RMX2061_defconfig ]; then
-              make O=out ARCH=arm64 vendor/RMX2061_defconfig $CFG_NAME
-            elif [ -f arch/arm64/configs/vendor/sm7125_defconfig ]; then
-              make O=out ARCH=arm64 vendor/sm7125_defconfig $CFG_NAME
+            if [ -f arch/arm64/configs/vendor/atoll-perf_defconfig ]; then
+              make O=out ARCH=arm64 vendor/atoll-perf_defconfig $CFG_NAME
+            elif [ -f arch/arm64/configs/atoll_defconfig ]; then
+              make O=out ARCH=arm64 atoll_defconfig $CFG_NAME
             else
               make O=out ARCH=arm64 $CFG_NAME
             fi
